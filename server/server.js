@@ -7,6 +7,7 @@ import cors from "cors"
 import dotenv from "dotenv"
 import apiRoutes from "./routes/index.js"
 import { testConnection } from "./config/db.js"
+import { validateAiConfig } from "./config/aiConfig.js"
 
 dotenv.config()
 
@@ -51,4 +52,5 @@ app.listen(PORT, () => {
   console.log(`   Health check: http://localhost:${PORT}/health`)
   console.log(`   API base:     http://localhost:${PORT}/api\n`)
   testConnection()
+  validateAiConfig()
 })

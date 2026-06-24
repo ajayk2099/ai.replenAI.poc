@@ -32,7 +32,8 @@ replenai/
     ├── package.json               # Backend deps
     ├── .env.example               # Backend env template (DB, Claude API key, etc.)
     ├── config/
-    │   └── db.js                  # PostgreSQL pool — TODO: set credentials
+    │   ├── db.js                  # PostgreSQL pool — TODO: set credentials
+    │   └── aiConfig.js            # AI provider selection + validation (AGENT_PROVIDER)
     ├── db/
     │   ├── schema.sql              # TODO: run this first to create tables
     │   ├── seed.sql                 # TODO: run this to populate mock data
@@ -40,7 +41,10 @@ replenai/
     │   ├── rulesQueries.js
     │   └── ordersQueries.js
     ├── services/
-    │   ├── claudeService.js       # TODO: set ANTHROPIC_API_KEY — Step 4 reasoning
+    │   ├── aiProvider.js          # Provider router — agentService calls ONLY this
+    │   ├── aiPromptShared.js      # Shared prompt + deterministic formula (all providers)
+    │   ├── claudeService.js       # Anthropic Claude provider
+    │   ├── azureOpenAIService.js  # Azure OpenAI provider — any deployed model
     │   └── agentService.js        # 6-step orchestration loop
     ├── controllers/
     │   ├── inventoryController.js
@@ -79,16 +83,70 @@ npm run dev
 # Check http://localhost:5000/health for DB connection status
 ```
 
-### 3. Claude API (optional but recommended)
+### 3. Step 4 AI provider — switch with ONE line
+
+Step 4 ("Generate Fix Actions") supports 3 interchangeable providers,
+selected by a single env var in `server/.env`:
 
 ```bash
-# In server/.env, set:
-# TODO: get your key at https://console.anthropic.com/settings/keys
-ANTHROPIC_API_KEY=sk-ant-api03-xxxxxxxx
-CLAUDE_MODEL=claude-sonnet-4-20250514
+AGENT_PROVIDER=deterministic   # default — no AI call, BR-01/BR-02 formula only
+# AGENT_PROVIDER=claude        # Anthropic Claude API
+# AGENT_PROVIDER=azure_openai  # Azure OpenAI — any model you've deployed
 ```
 
-Without a key, Step 4 falls back to a deterministic formula (BR-01) — the app still works end to end..
+| Provider | What happens | Required env vars |
+|---|---|---|
+| `deterministic` (default) | BR-01/BR-02 formula applied directly, no AI call | none |
+| `claude` | Calls Anthropic's API per flagged SKU | `ANTHROPIC_API_KEY`, `CLAUDE_MODEL` |
+| `azure_openai` | Calls your Azure OpenAI deployment per flagged SKU | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT` |
+
+**Switching providers or models never requires touching code.**
+`agentService.js` only ever calls `services/aiProvider.js`, which routes to
+whichever provider is configured. Adding a 4th provider later means adding
+one new file + one new `case` in `aiProvider.js` — `agentService.js` stays
+untouched.
+
+#### Using Azure OpenAI (GPT-5.1, GPT-4o, GPT-4.1, etc.)
+
+```bash
+# server/.env
+AGENT_PROVIDER=azure_openai
+AZURE_OPENAI_ENDPOINT=https://your-resource-name.openai.azure.com
+AZURE_OPENAI_API_KEY=your-key-from-azure-portal
+AZURE_OPENAI_DEPLOYMENT=your-deployment-name      # <- this is "the model"
+AZURE_OPENAI_API_VERSION=2024-08-01-preview
+```
+
+`AZURE_OPENAI_DEPLOYMENT` is the deployment name you chose in Azure AI
+Studio when you deployed a model — **not** the base model name. To switch
+from GPT-5.1 to GPT-4o (or any other deployed model), deploy it in Azure,
+then change only this one value and restart the backend:
+
+```bash
+AZURE_OPENAI_DEPLOYMENT=gpt-4o-deployment   # was: gpt-5-1-deployment
+```
+
+**Security**: the API key is read from `.env` only, sent in the `api-key`
+request header (never in a URL or logged), and never reaches the frontend —
+`azureOpenAIService.js` only runs server-side. For production, the file has
+a documented path to swap the raw key for Azure Managed Identity instead
+(see the comment block at the bottom of `server/services/azureOpenAIService.js`).
+
+#### Misconfiguration is visible immediately
+
+On boot, `server.js` calls `validateAiConfig()`, which prints a clear warning
+if `AGENT_PROVIDER` is set to `claude`/`azure_openai` but required keys are
+missing — and Step 4 still completes safely via the deterministic fallback
+rather than crashing the run:
+
+```
+⚠ AGENT_PROVIDER=azure_openai but missing: AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT — Step 4 will fall back to deterministic mode
+✓ AI provider: azure_openai
+```
+
+Without an API key (or with the flag off), the app still works end to end —
+order quantities are calculated deterministically and everything downstream
+(Step 5 PO creation, audit log, BR-05 DC rerouting) behaves identically.
 
 ### 4. Frontend
 
@@ -132,7 +190,9 @@ npm run dev
 ## Replacing placeholders — checklist
 
 - [ ] `server/.env` — DB_HOST, DB_USER, DB_PASSWORD, DB_NAME
-- [ ] `server/.env` — ANTHROPIC_API_KEY
+- [ ] `server/.env` — AGENT_PROVIDER (deterministic / claude / azure_openai)
+- [ ] `server/.env` — ANTHROPIC_API_KEY (only if using `claude`)
+- [ ] `server/.env` — AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_API_KEY / AZURE_OPENAI_DEPLOYMENT (only if using `azure_openai`)
 - [ ] `server/.env` — FRONTEND_URL (CORS, for production)
 - [ ] `.env` (frontend root) — VITE_API_BASE_URL
 - [ ] `server/db/schema.sql` — rename tables if needed (search/replace consistently across `db/*Queries.js`)
@@ -178,6 +238,10 @@ npm run dev
   raw UUIDs (spec 5.2/5.3 say "UUID") — consistent across the whole system
 - Claude API called via native `fetch()` instead of `@anthropic-ai/sdk`
   (spec 9.2) — functionally equivalent, no extra dependency
+- Step 4 AI backend is provider-agnostic (`AGENT_PROVIDER=deterministic |
+  claude | azure_openai`), extending beyond spec 9.2's Claude-only mention.
+  Spec's reasoning/JSON-output requirements are met identically by every
+  provider via the shared prompt in `aiPromptShared.js`.
 - Scheduled agent runs (spec 3: "or on a schedule e.g. every 4 hours") —
   manual trigger only; `node-cron` hook documented in `agentService.js`
 - `on_hand_qty` is not decremented when a PO is created (spec implies POs

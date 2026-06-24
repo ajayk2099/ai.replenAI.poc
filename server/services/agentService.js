@@ -5,7 +5,9 @@
 import { getFlaggedInventory, getDcStock } from "../db/inventoryQueries.js"
 import { getActiveRules } from "../db/rulesQueries.js"
 import { createAgentRun, completeAgentRun, insertLogsBulk, createPurchaseOrder, findStalePOs, cancelPO } from "../db/ordersQueries.js"
-import { getAgentRecommendation, calcOrderQtyFallback } from "./claudeService.js"
+import { calcOrderQtyFallback } from "./aiPromptShared.js"
+import { getStep4Recommendation, getProviderLabel } from "./aiProvider.js"
+import { AI_CONFIG } from "../config/aiConfig.js"
 
 // In-memory store of in-progress run logs (for polling endpoint)
 // TODO (Phase 2 scale-out): Replace with Redis if running multiple server instances
@@ -110,19 +112,27 @@ async function processAgentRun(runId) {
 
   log(3, "success", `Step 3 complete — ${activeRuleIds.length} rules applied to action plan`)
 
-  // ── Step 4: Generate Fix Actions (Claude API) ──────────────────────────
-  log(4, "info", `Calling Claude API (${process.env.CLAUDE_MODEL || "claude-sonnet-4-20250514"})...`)
-
+  // ── Step 4: Generate Fix Actions ────────────────────────────────────────
+  // TODO: To switch AI providers/models, change ONE line in server/.env:
+  //   AGENT_PROVIDER=deterministic | claude | azure_openai
+  // No code changes needed here, ever — this calls the provider router
+  // (aiProvider.js), which picks the right backend. See server/config/aiConfig.js
+  // for all provider settings (Azure deployment name, Claude model, etc.)
   const recommendations = []
+  const providerLabel = getProviderLabel()
+  const logType = AI_CONFIG.provider === "deterministic" ? "info" : "ai"
+
+  log(4, "info", `Step 4 provider: ${providerLabel}`)
+
   for (const item of flagged.slice(0, 5)) {
-    // TODO: This calls the real Claude API if ANTHROPIC_API_KEY is set in .env
-    const rec = await getAgentRecommendation(item, activeRules)
+    const rec = await getStep4Recommendation(item, activeRules)
     recommendations.push({ item, rec })
-    log(4, "ai", `[AI] ${item.sku_id}: action=${rec.action}, orderQty=${rec.orderQty}, urgency=${rec.urgency}, dc=${item.primary_dc_id} (${rec.source})`)
+    log(4, logType, `[${providerLabel}] ${item.sku_id}: action=${rec.action}, orderQty=${rec.orderQty}, urgency=${rec.urgency}, dc=${item.primary_dc_id} (${rec.source})`)
     if (rec.reasoning) {
-      log(4, "ai", `[AI] ${item.sku_id}: reasoning — ${rec.reasoning}`)
+      log(4, logType, `[${providerLabel}] ${item.sku_id}: reasoning — ${rec.reasoning}`)
     }
   }
+
   log(4, "success", `Step 4 complete — action plan generated for ${flagged.length} SKUs`)
 
   // ── Step 5: Execute Actions — create POs + update inventory ───────────
